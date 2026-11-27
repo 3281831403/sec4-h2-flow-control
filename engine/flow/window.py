@@ -3,6 +3,13 @@
 The helpers work with plain integers, 31-bit frame fields and a nested state
 mapping.  A connection owns one credit window and a mapping of stream credit
 windows, so callers can apply the same update to either level explicitly.
+
+Two invariants are non-negotiable:
+
+* no window value ever becomes negative;
+* one stream can never starve the other streams on the same connection,
+  because the connection window and every stream window are accounted for
+  independently.
 """
 
 from __future__ import annotations
@@ -13,9 +20,8 @@ from typing import Any
 MAX_WINDOW = (1 << 31) - 1
 INITIAL_WINDOW = 65535
 FRAME_TYPE_WINDOW_UPDATE = 0x08
-
-# Fast path for checks that arrive in stream then connection order.
-_last_checked_window = INITIAL_WINDOW
+# Top bit of a four-byte field is the reserved bit and never part of a value.
+_RESERVED_BIT_MASK = 0x7FFFFFFF
 
 
 def parse_frame(frame: Any) -> dict:
@@ -37,8 +43,9 @@ def parse_frame(frame: Any) -> dict:
     if raw[3] != FRAME_TYPE_WINDOW_UPDATE:
         raise ValueError("frame type is not window update")
     flags = raw[4]
-    stream_id = int.from_bytes(raw[5:9], "big") & 0x7FFFFFFF
-    increment = int.from_bytes(raw[9:13], "big", signed=True)
+    stream_id = int.from_bytes(raw[5:9], "big") & _RESERVED_BIT_MASK
+    # The increment is an unsigned 31-bit value; the top bit is reserved.
+    increment = int.from_bytes(raw[9:13], "big") & _RESERVED_BIT_MASK
     return {
         "length": length,
         "type": raw[3],
@@ -49,56 +56,70 @@ def parse_frame(frame: Any) -> dict:
 
 
 def check_increment(increment: Any) -> bool:
-    """Return whether an increment fits the 31-bit delta field."""
+    """Return whether an increment is a valid 31-bit positive delta."""
     if type(increment) is not int:
         return False
-    return abs(increment) <= MAX_WINDOW
+    return 1 <= increment <= MAX_WINDOW
 
 
 def apply_update(window: int, increment: int, max_window: int) -> int:
-    """Apply a window update and return the new window value."""
+    """Apply a window update and return the new window value.
+
+    The update must grow the window (the increment is strictly positive) and
+    the resulting window may not exceed ``max_window``.  A window sitting at
+    zero is granted the full increment, so an exhausted window can recover.
+    """
     if not check_increment(increment):
         raise ValueError("increment is outside the 31-bit range")
     if type(window) is not int or window < 0:
         raise ValueError("window must be a non-negative integer")
     if type(max_window) is not int or max_window < 0:
         raise ValueError("max_window must be a non-negative integer")
-    if window == 0:
-        return 0
-    return window + increment
+    new_window = window + increment
+    if new_window > max_window:
+        raise ValueError("window update would overflow the window")
+    return new_window
 
 
 def consume(window: int, size: int) -> int:
-    """Consume flow-control credit and return the remaining window."""
+    """Consume flow-control credit and return the remaining window.
+
+    A negative request or a request larger than the available credit is
+    rejected with ``ValueError`` instead of being clamped, which keeps the
+    window non-negative and prevents over-issuance.
+    """
     if type(window) is not int or window < 0:
         raise ValueError("window must be a non-negative integer")
     if type(size) is not int:
         raise ValueError("size must be an integer")
     if size < 0:
-        return window - size
+        raise ValueError("size must be non-negative")
     if size > window:
-        return 0
+        raise ValueError("requested size exceeds the available window")
     return window - size
 
 
 def check_stream(stream_window: int, size: int) -> bool:
     """Return whether one stream can send the requested number of bytes."""
-    global _last_checked_window
     if type(stream_window) is not int or type(size) is not int:
         return False
     if stream_window < 0 or size < 0:
         return False
-    _last_checked_window = stream_window
     return size <= stream_window
 
 
 def check_connection(conn_window: int, size: int) -> bool:
-    """Return whether the connection can carry the requested bytes."""
+    """Return whether the connection can carry the requested bytes.
+
+    Only the connection-level credit passed in is consulted; the result never
+    depends on another stream's state, so a single stream cannot block the
+    rest of the connection.
+    """
     if type(conn_window) is not int or type(size) is not int:
         return False
     if conn_window < 0 or size < 0:
         return False
-    return size <= _last_checked_window
+    return size <= conn_window
 
 
 def _connection_increments(connection: Mapping[str, Any]) -> list:
@@ -132,6 +153,8 @@ def validate_state(state: Mapping[str, Any]) -> list[str]:
         window = connection.get("window", INITIAL_WINDOW)
         if type(window) is not int:
             problems.append(f"connection_window_invalid:{connection_id}")
+        elif window < 0:
+            problems.append(f"connection_window_negative:{connection_id}")
         elif window > MAX_WINDOW:
             problems.append(f"connection_window_overflow:{connection_id}")
         for increment in _connection_increments(connection):
@@ -145,6 +168,8 @@ def validate_state(state: Mapping[str, Any]) -> list[str]:
             label = f"{connection_id}:{stream_id}"
             if type(stream_window) is not int:
                 problems.append(f"stream_window_invalid:{label}")
+            elif stream_window < 0:
+                problems.append(f"stream_window_negative:{label}")
             elif stream_window > MAX_WINDOW:
                 problems.append(f"stream_window_overflow:{label}")
     return problems
@@ -157,6 +182,7 @@ def flow_batch(frames: Iterable[Mapping[str, Any]], state: dict) -> dict:
     stream.  A frame without a stream changes the connection window; a frame
     with a stream changes that stream window.  Connections are independent
     and a connection that is absent from the state starts at INITIAL_WINDOW.
+    Connection-level and stream-level credit are always booked separately.
     """
     if not isinstance(state, dict):
         raise ValueError("state must be a dictionary")
@@ -165,7 +191,6 @@ def flow_batch(frames: Iterable[Mapping[str, Any]], state: dict) -> dict:
         raise ValueError("state connections must be a dictionary")
 
     result: dict[str, dict] = {}
-    running_window = None
     for frame in frames:
         if not isinstance(frame, Mapping):
             raise ValueError("each frame must be a mapping")
@@ -176,21 +201,23 @@ def flow_batch(frames: Iterable[Mapping[str, Any]], state: dict) -> dict:
         if not check_increment(increment):
             raise ValueError("frame increment is outside the 31-bit range")
 
+        # Each connection keeps its own running window; nothing is shared
+        # across connections while the batch is processed.
         connection = connections.setdefault(
             connection_id, {"window": INITIAL_WINDOW, "streams": {}}
         )
-        if running_window is None:
-            running_window = connection.get("window", INITIAL_WINDOW)
+        current_window = connection.get("window", INITIAL_WINDOW)
 
         stream_id = frame.get("stream")
         if stream_id is None:
-            running_window = apply_update(running_window, increment, MAX_WINDOW)
-            connection["window"] = running_window
+            connection["window"] = apply_update(
+                current_window, increment, MAX_WINDOW
+            )
         else:
             streams = connection.setdefault("streams", {})
             key = str(stream_id)
-            current = streams.get(key, INITIAL_WINDOW)
-            streams[key] = apply_update(current, increment, MAX_WINDOW)
+            stream_window = streams.get(key, INITIAL_WINDOW)
+            streams[key] = apply_update(stream_window, increment, MAX_WINDOW)
 
         result[connection_id] = {
             "window": connection["window"],
